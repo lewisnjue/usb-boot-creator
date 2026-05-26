@@ -7,8 +7,12 @@
 #include <memory>
 #include <array>
 #include <cstring>
+#include <filesystem>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <sys/wait.h>
+
+namespace fs = std::filesystem;
 
 // ─────────────────────────────────────────────
 //  App State
@@ -48,18 +52,54 @@ static std::string exec_cmd(const std::string &cmd) {
     return result;
 }
 
+static bool has_command(const std::string &name) {
+    return !exec_cmd("command -v " + name + " 2>/dev/null").empty();
+}
+
+static std::string escape_markup(const std::string &text) {
+    gchar *escaped = g_markup_escape_text(text.c_str(), text.size());
+    std::string result(escaped);
+    g_free(escaped);
+    return result;
+}
+
+static std::string shell_quote(const std::string &text) {
+    std::string escaped = "'";
+    for (char c : text) {
+        if (c == '\'')
+            escaped += "'\"'\"'";
+        else
+            escaped += c;
+    }
+    escaped += "'";
+    return escaped;
+}
+
 static void append_log(const std::string &msg) {
     GtkTextIter end;
     gtk_text_buffer_get_end_iter(app.log_buffer, &end);
     gtk_text_buffer_insert(app.log_buffer, &end, (msg + "\n").c_str(), -1);
-    // Auto-scroll
     GtkTextMark *mark = gtk_text_buffer_get_mark(app.log_buffer, "insert");
     gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(app.log_view), mark, 0.0, FALSE, 0, 1.0);
 }
 
 static void set_status(const std::string &msg, const std::string &color = "#a8b2d8") {
-    std::string markup = "<span color='" + color + "'>" + msg + "</span>";
+    std::string markup = "<span color='" + escape_markup(color) + "'>" + escape_markup(msg) + "</span>";
     gtk_label_set_markup(GTK_LABEL(app.status_label), markup.c_str());
+}
+
+static bool is_root_user() {
+    return geteuid() == 0;
+}
+
+static bool is_regular_file(const std::string &path) {
+    std::error_code ec;
+    return fs::exists(path, ec) && fs::is_regular_file(path, ec);
+}
+
+static bool is_block_device(const std::string &path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISBLK(st.st_mode);
 }
 
 // ─────────────────────────────────────────────
@@ -74,36 +114,37 @@ struct DiskInfo {
 
 static std::vector<DiskInfo> get_disks() {
     std::vector<DiskInfo> disks;
-    // Use lsblk to list block devices
-    std::string out = exec_cmd("lsblk -d -o NAME,SIZE,MODEL,TRAN -J 2>/dev/null || lsblk -d -o NAME,SIZE,MODEL,TRAN 2>/dev/null");
+    std::string out = exec_cmd("lsblk -d -P -o NAME,SIZE,MODEL,TRAN,TYPE 2>/dev/null");
     if (out.empty()) return disks;
 
-    // Parse plain text output of lsblk
-    std::string plain = exec_cmd("lsblk -d -o NAME,SIZE,MODEL,TRAN 2>/dev/null | tail -n +2");
-    std::istringstream ss(plain);
+    std::istringstream ss(out);
     std::string line;
     while (std::getline(ss, line)) {
         if (line.empty()) continue;
-        std::istringstream ls(line);
-        std::string name, size, model, tran;
-        ls >> name >> size;
-        std::getline(ls, model);
-        // trim
-        while (!model.empty() && model[0] == ' ') model.erase(0,1);
-        // last token in model might be tran
-        size_t last_space = model.rfind(' ');
-        if (last_space != std::string::npos) {
-            tran = model.substr(last_space+1);
-            model = model.substr(0, last_space);
-            while (!model.empty() && model.back() == ' ') model.pop_back();
-        }
 
-        DiskInfo d;
-        d.path = "/dev/" + name;
-        d.model = model.empty() ? "Unknown" : model;
-        d.size = size;
-        d.type = tran;
-        disks.push_back(d);
+        auto read_field = [&](const std::string &key) {
+            std::string needle = key + "=\"";
+            size_t start = line.find(needle);
+            if (start == std::string::npos) return std::string();
+            start += needle.size();
+            size_t end = line.find('"', start);
+            return end == std::string::npos ? std::string() : line.substr(start, end - start);
+        };
+
+        std::string name = read_field("NAME");
+        std::string size = read_field("SIZE");
+        std::string model = read_field("MODEL");
+        std::string tran = read_field("TRAN");
+        std::string type = read_field("TYPE");
+
+        if (name.empty() || type != "disk") continue;
+
+        DiskInfo disk;
+        disk.path = "/dev/" + name;
+        disk.model = model.empty() ? "Unknown" : model;
+        disk.size = size.empty() ? "Unknown" : size;
+        disk.type = tran.empty() ? "Unknown" : tran;
+        disks.push_back(disk);
     }
     return disks;
 }
@@ -113,10 +154,13 @@ static std::vector<DiskInfo> get_disks() {
 // ─────────────────────────────────────────────
 static void refresh_disks(GtkWidget*, gpointer) {
     gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(app.disk_combo));
+    app.selected_disk.clear();
     auto disks = get_disks();
     if (disks.empty()) {
         gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.disk_combo), "No drives detected");
-        gtk_label_set_text(GTK_LABEL(app.disk_info_label), "No drives found. Try running with sudo.");
+        gtk_widget_set_sensitive(app.disk_combo, FALSE);
+        gtk_widget_set_sensitive(app.write_btn, FALSE);
+        gtk_label_set_text(GTK_LABEL(app.disk_info_label), "No drives found. Try running with sudo or use a different USB port.");
         append_log("⚠  No drives detected. Ensure lsblk is available and run with sufficient permissions.");
     } else {
         for (auto &d : disks) {
@@ -125,6 +169,8 @@ static void refresh_disks(GtkWidget*, gpointer) {
             gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.disk_combo), entry.c_str());
         }
         gtk_combo_box_set_active(GTK_COMBO_BOX(app.disk_combo), 0);
+        gtk_widget_set_sensitive(app.disk_combo, TRUE);
+        gtk_widget_set_sensitive(app.write_btn, TRUE);
         append_log("✔  Found " + std::to_string(disks.size()) + " drive(s).");
     }
 }
@@ -134,20 +180,27 @@ static void refresh_disks(GtkWidget*, gpointer) {
 // ─────────────────────────────────────────────
 static void on_disk_changed(GtkComboBox *combo, gpointer) {
     gchar *text = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(combo));
-    if (!text) return;
+    if (!text) {
+        app.selected_disk.clear();
+        return;
+    }
     std::string entry(text);
     g_free(text);
 
-    // Extract /dev/... prefix
     if (entry.rfind("/dev/", 0) == 0) {
         size_t sp = entry.find(' ');
         app.selected_disk = (sp != std::string::npos) ? entry.substr(0, sp) : entry;
 
-        // Get details
         std::string detail_cmd = "lsblk -d -o NAME,SIZE,MODEL,VENDOR,TRAN,TYPE,FSTYPE " + app.selected_disk + " 2>/dev/null";
         std::string details = exec_cmd(detail_cmd);
-        gtk_label_set_text(GTK_LABEL(app.disk_info_label), details.c_str());
+        if (details.empty())
+            gtk_label_set_text(GTK_LABEL(app.disk_info_label), "Unable to load disk details.");
+        else
+            gtk_label_set_text(GTK_LABEL(app.disk_info_label), details.c_str());
+
         append_log("→ Selected disk: " + app.selected_disk);
+    } else {
+        app.selected_disk.clear();
     }
 }
 
@@ -174,16 +227,22 @@ static void on_browse_iso(GtkWidget*, gpointer) {
 
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
         char *filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
-        app.selected_iso = filename;
-        gtk_entry_set_text(GTK_ENTRY(app.iso_entry), filename);
-        g_free(filename);
+        if (filename) {
+            app.selected_iso = filename;
+            gtk_entry_set_text(GTK_ENTRY(app.iso_entry), filename);
+            g_free(filename);
 
-        // Get ISO info
-        std::string size_str = exec_cmd("du -h '" + app.selected_iso + "' 2>/dev/null | awk '{print $1}'");
-        while (!size_str.empty() && (size_str.back() == '\n' || size_str.back() == '\r'))
-            size_str.pop_back();
-        gtk_label_set_text(GTK_LABEL(app.iso_info_label), ("Size: " + size_str).c_str());
-        append_log("✔  ISO selected: " + app.selected_iso + "  (" + size_str + ")");
+            if (is_regular_file(app.selected_iso)) {
+                std::string size_str = exec_cmd("du -h '" + app.selected_iso + "' 2>/dev/null | awk '{print $1}'");
+                while (!size_str.empty() && (size_str.back() == '\n' || size_str.back() == '\r'))
+                    size_str.pop_back();
+                gtk_label_set_text(GTK_LABEL(app.iso_info_label), ("Size: " + size_str).c_str());
+                append_log("✔  ISO selected: " + app.selected_iso + "  (" + size_str + ")");
+            } else {
+                gtk_label_set_text(GTK_LABEL(app.iso_info_label), "Selected file is not a readable ISO image.");
+                append_log("⚠  Selected file is not a regular ISO image: " + app.selected_iso);
+            }
+        }
     }
     gtk_widget_destroy(dialog);
 }
@@ -217,11 +276,15 @@ static void write_thread(WriteData *wd) {
     // Build the dd command with progress tracking
     // We redirect stderr to a temp file to capture progress
     std::string tmp_log = "/tmp/dd_progress_" + std::to_string(getpid()) + ".log";
-    std::string cmd = "pkexec dd if='" + iso + "' of='" + disk +
-                      "' bs=4M status=progress conv=fsync 2>'" + tmp_log + "'; echo EXIT_CODE:$? >>'" + tmp_log + "'";
+    std::string dd_command = is_root_user() ? "dd" : "pkexec dd";
+    if (!is_root_user() && !has_command("pkexec")) {
+        append_log("✘  pkexec is not available. Run the application as root or install policykit.");
+        return;
+    }
+    std::string cmd = dd_command + " if=" + shell_quote(iso) + " of=" + shell_quote(disk) +
+                      " bs=4M status=progress conv=fsync 2>" + shell_quote(tmp_log) +
+                      " ; echo EXIT_CODE:$? >>" + shell_quote(tmp_log);
 
-    // Alternative: use dd with progress — run in a shell
-    // We'll launch it and monitor the log file
     FILE *proc = popen(cmd.c_str(), "r");
 
     // Monitor log file in a loop
@@ -345,12 +408,29 @@ static void on_write_clicked(GtkWidget*, gpointer) {
     }
 
     // Check ISO exists
-    std::ifstream f(app.selected_iso);
-    if (!f.good()) {
+    if (!is_regular_file(app.selected_iso)) {
         set_status("✘  ISO file not found.", "#ff6b6b");
         GtkWidget *d = gtk_message_dialog_new(GTK_WINDOW(app.window),
             GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_ERROR, GTK_BUTTONS_OK,
             "ISO file not found:\n%s", app.selected_iso.c_str());
+        gtk_dialog_run(GTK_DIALOG(d)); gtk_widget_destroy(d);
+        return;
+    }
+
+    if (!is_block_device(app.selected_disk)) {
+        set_status("✘  Selected target is not a valid block device.", "#ff6b6b");
+        GtkWidget *d = gtk_message_dialog_new(GTK_WINDOW(app.window),
+            GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_ERROR, GTK_BUTTONS_OK,
+            "Selected target is not a valid block device:\n%s", app.selected_disk.c_str());
+        gtk_dialog_run(GTK_DIALOG(d)); gtk_widget_destroy(d);
+        return;
+    }
+
+    if (!is_root_user() && !has_command("pkexec")) {
+        set_status("✘  pkexec is required to perform disk writes.", "#ff6b6b");
+        GtkWidget *d = gtk_message_dialog_new(GTK_WINDOW(app.window),
+            GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_ERROR, GTK_BUTTONS_OK,
+            "This application needs root privileges to write the ISO image.\nPlease install policykit or launch as root.");
         gtk_dialog_run(GTK_DIALOG(d)); gtk_widget_destroy(d);
         return;
     }

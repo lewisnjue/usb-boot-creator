@@ -1,0 +1,6 @@
+usb_creator
+usb_creator_debug
+*.o
+*.log
+/build
+/.cache
