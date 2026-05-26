@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=USB Boot Creator
+GenericName=Bootable USB Creator
+Comment=Write ISO images to USB drives to create bootable media
+Exec=pkexec /usr/local/bin/usb_creator
+Icon=usb_creator
+Terminal=false
+Categories=System;Utility;
+Keywords=usb;iso;boot;bootable;flash;drive;dd;linux;image;
+StartupNotify=true
+StartupWMClass=usb_creator
+MimeType=application/x-cd-image;application/x-iso9660-image;
